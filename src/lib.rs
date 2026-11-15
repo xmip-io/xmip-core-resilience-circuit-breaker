@@ -9,10 +9,14 @@
 //! success closes the circuit while a failure opens it again for another
 //! period. A success at any time forgets the failures counted so far. The
 //! guard keeps its state behind a lock, so one breaker may stand in front of
-//! many callers.
+//! many callers, and counts the open period on the monotonic reading of the
+//! Clock it is handed (`xcore::Clock::monotonic_nanos`; ADR-0068, amendment
+//! 2026-11-15), so a test steps its clock past the period.
 
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use xcore::Clock;
+use xcore::clock::between;
 use xcore::lock::Locked;
 
 use resilience::{Attempt, Decision, Guard};
@@ -31,26 +35,28 @@ pub enum State {
 #[derive(Debug)]
 struct Inner {
     failures: u32,
-    opened_at: Option<Instant>,
+    /// When the circuit opened, on the clock's monotonic reading.
+    opened_at: Option<i128>,
     trial_in_flight: bool,
 }
 
 /// The circuit breaker guard.
-#[derive(Debug)]
 pub struct CircuitBreaker {
     failure_threshold: u32,
     open_for: Duration,
+    clock: Arc<dyn Clock>,
     inner: Mutex<Inner>,
 }
 
 impl CircuitBreaker {
-    /// Open after `failure_threshold` consecutive failures, for `open_for`.
-    /// A threshold of zero is taken as one.
+    /// Open after `failure_threshold` consecutive failures, for `open_for`
+    /// counted on `clock`. A threshold of zero is taken as one.
     #[must_use]
-    pub fn new(failure_threshold: u32, open_for: Duration) -> Self {
+    pub fn new(failure_threshold: u32, open_for: Duration, clock: Arc<dyn Clock>) -> Self {
         Self {
             failure_threshold: failure_threshold.max(1),
             open_for,
+            clock,
             inner: Mutex::new(Inner {
                 failures: 0,
                 opened_at: None,
@@ -62,7 +68,8 @@ impl CircuitBreaker {
     /// Where the circuit stands now.
     #[must_use]
     pub fn state(&self) -> State {
-        Self::state_of(&self.lock(), self.open_for)
+        let inner = self.lock();
+        self.state_of(&inner, self.clock.monotonic_nanos())
     }
 
     /// Consecutive failures counted while closed.
@@ -71,10 +78,15 @@ impl CircuitBreaker {
         self.lock().failures
     }
 
-    fn state_of(inner: &Inner, open_for: Duration) -> State {
-        match inner.opened_at {
+    /// How long the circuit has been open at `now`, where it is.
+    fn open_since(inner: &Inner, now: i128) -> Option<Duration> {
+        inner.opened_at.map(|opened_at| between(opened_at, now))
+    }
+
+    fn state_of(&self, inner: &Inner, now: i128) -> State {
+        match Self::open_since(inner, now) {
             None => State::Closed,
-            Some(opened_at) if opened_at.elapsed() >= open_for => State::HalfOpen,
+            Some(open) if open >= self.open_for => State::HalfOpen,
             Some(_) => State::Open,
         }
     }
@@ -91,12 +103,12 @@ impl Guard for CircuitBreaker {
 
     fn before(&self, _: u32) -> Decision {
         let mut inner = self.lock();
-        match Self::state_of(&inner, self.open_for) {
+        let now = self.clock.monotonic_nanos();
+        match self.state_of(&inner, now) {
             State::Closed => Decision::Proceed,
             State::Open => {
-                let remaining = inner.opened_at.map_or(Duration::ZERO, |opened_at| {
-                    self.open_for.saturating_sub(opened_at.elapsed())
-                });
+                let open = Self::open_since(&inner, now).unwrap_or_default();
+                let remaining = self.open_for.saturating_sub(open);
                 Decision::Refuse(format!(
                     "the circuit is open for {}ms more",
                     remaining.as_millis()
@@ -114,18 +126,19 @@ impl Guard for CircuitBreaker {
 
     fn after(&self, attempt: &Attempt) -> Decision {
         let mut inner = self.lock();
+        let now = self.clock.monotonic_nanos();
         if attempt.succeeded() {
             inner.failures = 0;
             inner.opened_at = None;
             inner.trial_in_flight = false;
         } else if inner.opened_at.is_some() {
-            inner.opened_at = Some(Instant::now());
+            inner.opened_at = Some(now);
             inner.trial_in_flight = false;
         } else {
             inner.failures += 1;
             if inner.failures >= self.failure_threshold {
                 inner.failures = 0;
-                inner.opened_at = Some(Instant::now());
+                inner.opened_at = Some(now);
             }
         }
         Decision::Proceed
@@ -139,6 +152,24 @@ mod tests {
     use std::assert_matches;
     use std::cell::Cell;
     use xcore::Failure;
+    use xcore::clock::Stepped;
+
+    /// The open period the breakers here are opened for.
+    const OPEN_FOR: Duration = Duration::from_secs(60);
+
+    /// The least a stepped clock passes.
+    const NANOSECOND: Duration = Duration::from_nanos(1);
+
+    /// A breaker opening after `failure_threshold` failures, for
+    /// [`OPEN_FOR`] counted on the clock beside it.
+    fn breaker(failure_threshold: u32) -> (CircuitBreaker, Arc<Stepped>) {
+        let clock = Arc::new(Stepped::default());
+        let counted = Arc::clone(&clock) as Arc<dyn Clock>;
+        (
+            CircuitBreaker::new(failure_threshold, OPEN_FOR, counted),
+            clock,
+        )
+    }
 
     fn failed() -> Attempt {
         Attempt {
@@ -158,7 +189,7 @@ mod tests {
 
     #[test]
     fn failures_up_to_the_threshold_open_the_circuit_and_attempts_are_refused() {
-        let breaker = CircuitBreaker::new(2, Duration::from_secs(60));
+        let (breaker, _) = breaker(2);
         assert_eq!(breaker.technology(), "circuit-breaker");
         assert_eq!(breaker.state(), State::Closed);
         assert_eq!(breaker.before(1), Decision::Proceed);
@@ -175,7 +206,7 @@ mod tests {
 
     #[test]
     fn a_success_forgets_the_failures_counted_so_far() {
-        let breaker = CircuitBreaker::new(3, Duration::from_secs(60));
+        let (breaker, _) = breaker(3);
         breaker.after(&failed());
         breaker.after(&failed());
         assert_eq!(breaker.failures(), 2);
@@ -188,16 +219,20 @@ mod tests {
 
     #[test]
     fn after_the_open_period_one_trial_goes_and_its_outcome_decides() {
-        let breaker = CircuitBreaker::new(1, Duration::from_millis(2));
+        let (breaker, clock) = breaker(1);
         breaker.after(&failed());
         assert_eq!(breaker.state(), State::Open);
-        std::thread::sleep(Duration::from_millis(4));
-        assert_eq!(breaker.state(), State::HalfOpen);
+        clock.pass(OPEN_FOR.saturating_sub(NANOSECOND));
+        assert_eq!(breaker.state(), State::Open, "a nanosecond short");
+        clock.pass(NANOSECOND);
+        assert_eq!(breaker.state(), State::HalfOpen, "its open period passed");
         assert_eq!(breaker.before(1), Decision::Proceed, "the trial goes");
         assert_matches!(breaker.before(1), Decision::Refuse(_), "one at a time");
         breaker.after(&failed());
         assert_eq!(breaker.state(), State::Open, "a failed trial re-opens");
-        std::thread::sleep(Duration::from_millis(4));
+        clock.pass(OPEN_FOR.saturating_sub(NANOSECOND));
+        assert_eq!(breaker.state(), State::Open, "for a whole period again");
+        clock.pass(NANOSECOND);
         assert_eq!(breaker.before(1), Decision::Proceed);
         breaker.after(&succeeded());
         assert_eq!(breaker.state(), State::Closed, "a successful trial closes");
@@ -205,8 +240,19 @@ mod tests {
     }
 
     #[test]
+    fn an_open_circuit_says_how_long_it_stays_open() {
+        let (breaker, clock) = breaker(1);
+        breaker.after(&failed());
+        clock.pass(Duration::from_secs(15));
+        assert_eq!(
+            breaker.before(1),
+            Decision::Refuse("the circuit is open for 45000ms more".into())
+        );
+    }
+
+    #[test]
     fn under_execute_an_open_circuit_refuses_without_running_the_operation() {
-        let breaker = CircuitBreaker::new(1, Duration::from_secs(60));
+        let (breaker, _) = breaker(1);
         let guards: [&dyn Guard; 1] = [&breaker];
         let calls = Cell::new(0);
         let first: Result<Guarded<()>, Failure> = execute(&guards, || {
@@ -247,7 +293,7 @@ mod tests {
 
     #[test]
     fn a_breaker_ahead_of_retry_stops_the_retries_once_it_opens() {
-        let breaker = CircuitBreaker::new(2, Duration::from_secs(60));
+        let (breaker, _) = breaker(2);
         let guards: [&dyn Guard; 2] = [&breaker, &Again(5)];
         let calls = Cell::new(0);
         let outcome: Result<Guarded<()>, Failure> = execute(&guards, || {
