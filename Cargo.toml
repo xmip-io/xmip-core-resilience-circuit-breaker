@@ -3,7 +3,7 @@ name = "xmip-core-resilience-circuit-breaker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-resilience-circuit-breaker"
+repository = "https://github.com/xmip-io/xmip-core-resilience-circuit-breaker"
 description = "Circuit breaker guard: consecutive failures open the circuit, attempts are refused while it is open, and one trial after the open period decides whether it closes. A xmip-core-resilience technology."
 publish.workspace = true
 

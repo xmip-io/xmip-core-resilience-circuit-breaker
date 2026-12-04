@@ -9,4 +9,4 @@ permissions:
 
 jobs:
   verify:
-    uses: IlleNilsson/.github/.github/workflows/rust-verify.yml@v1
+    uses: xmip-io/.github/.github/workflows/rust-verify.yml@v1
