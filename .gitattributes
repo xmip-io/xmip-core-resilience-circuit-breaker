@@ -28,3 +28,7 @@
 # cmd.exe is the one case where LF is not merely unconventional but wrong.
 *.cmd text eol=crlf
 *.bat text eol=crlf
+
+# What describes an installation ends in .xmip and is TOML inside (ADR-0031,
+# amendments 2026-11-04 and 2026-11-10); GitHub shows it so.
+*.xmip linguist-language=TOML
