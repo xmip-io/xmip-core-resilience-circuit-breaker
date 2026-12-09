@@ -48,6 +48,18 @@ pub struct CircuitBreaker {
     inner: Mutex<Inner>,
 }
 
+/// The threshold, the period and where the circuit stands: the clock has no
+/// words of its own.
+impl std::fmt::Debug for CircuitBreaker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CircuitBreaker")
+            .field("failure_threshold", &self.failure_threshold)
+            .field("open_for", &self.open_for)
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
 impl CircuitBreaker {
     /// Open after `failure_threshold` consecutive failures, for `open_for`
     /// counted on `clock`. A threshold of zero is taken as one.
