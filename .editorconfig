@@ -5,8 +5,11 @@ charset = utf-8
 end_of_line = lf
 insert_final_newline = true
 trim_trailing_whitespace = true
+# The estate writes American English (CONTRIBUTING).
+spelling_language = en-US
 
-[*.{rs,toml}]
+# A .xmip file is TOML inside (ADR-0031).
+[*.{rs,toml,xmip}]
 indent_style = space
 indent_size = 4
 
